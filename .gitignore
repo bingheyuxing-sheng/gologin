@@ -1,0 +1,9 @@
+# Go compiled binary
+gologin
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
