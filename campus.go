@@ -86,7 +86,7 @@ func main() {
 	case "-h", "--help", "help":
 		printHelp()
 	default:
-		runErr = fmt.Errorf("未知命令: %s", cmd)
+		runErr = fmt.Errorf("unknown command: %s", cmd)
 	}
 	if runErr != nil {
 		app.log("ERROR", "%v", runErr)
@@ -235,7 +235,7 @@ func cleanConfValue(v string) string {
 
 func (a *App) SaveConfig() error {
 	var b strings.Builder
-	fmt.Fprintln(&b, "# gologin Go 版配置文件")
+	fmt.Fprintln(&b, "# gologin configuration file")
 	fmt.Fprintf(&b, "CAMPUS_USERNAME='%s'\n", escapeConf(a.cfg.Username))
 	fmt.Fprintf(&b, "CAMPUS_PASSWORD='%s'\n", escapeConf(a.cfg.Password))
 	fmt.Fprintf(&b, "PORTAL_BASE='%s'\n", escapeConf(a.cfg.PortalBase))
@@ -253,21 +253,21 @@ func escapeConf(s string) string {
 func (a *App) Init() error {
 	reader := bufio.NewReader(os.Stdin)
 	fmt.Println("========================================")
-	fmt.Println("  校园网认证 - Go 版配置")
+	fmt.Println("  Campus Network Auth - Go Configuration")
 	fmt.Println("========================================")
 
-	a.cfg.Username = prompt(reader, "校园网账号", a.cfg.Username)
-	a.cfg.Password = promptSecret(reader, "校园网密码", a.cfg.Password)
-	a.cfg.PortalBase = prompt(reader, "Portal 地址", a.cfg.PortalBase)
-	a.cfg.CheckURL = prompt(reader, "联网检测 URL", a.cfg.CheckURL)
-	interval := prompt(reader, "心跳间隔秒数", strconv.Itoa(int(a.cfg.HeartbeatInterval/time.Second)))
+	a.cfg.Username = prompt(reader, "Campus account", a.cfg.Username)
+	a.cfg.Password = promptSecret(reader, "Campus password", a.cfg.Password)
+	a.cfg.PortalBase = prompt(reader, "Portal URL", a.cfg.PortalBase)
+	a.cfg.CheckURL = prompt(reader, "Connectivity check URL", a.cfg.CheckURL)
+	interval := prompt(reader, "Heartbeat interval (seconds)", strconv.Itoa(int(a.cfg.HeartbeatInterval/time.Second)))
 	if n, err := strconv.Atoi(interval); err == nil && n > 0 {
 		a.cfg.HeartbeatInterval = time.Duration(n) * time.Second
 	}
 	if err := a.SaveConfig(); err != nil {
 		return err
 	}
-	a.log("INFO", "配置已保存到 %s", a.confFile)
+	a.log("INFO", "Configuration saved to %s", a.confFile)
 	return nil
 }
 
@@ -288,7 +288,7 @@ func prompt(r *bufio.Reader, label, def string) string {
 func promptSecret(r *bufio.Reader, label, def string) string {
 	fmt.Printf("%s", label)
 	if def != "" {
-		fmt.Print(" [保留原值]")
+		fmt.Print(" [keep current]")
 	}
 	fmt.Print(": ")
 	_ = runStty("-echo")
@@ -316,14 +316,14 @@ func (a *App) Login(args []string) error {
 	}
 
 	fmt.Println("========================================")
-	fmt.Println("  校园网登录 (Go)")
+	fmt.Println("  Campus Network Login (Go)")
 	fmt.Println("========================================")
-	fmt.Printf("  账号: %s\n", a.cfg.Username)
-	fmt.Printf("  密码: %s\n", strings.Repeat("*", len([]rune(a.cfg.Password))))
+	fmt.Printf("  Account:  %s\n", a.cfg.Username)
+	fmt.Printf("  Password: %s\n", strings.Repeat("*", len([]rune(a.cfg.Password))))
 	fmt.Println("========================================")
 
 	if a.CheckNetwork() {
-		a.log("INFO", "网络已连通，无需认证")
+		a.log("INFO", "Network already connected, no auth needed")
 		return a.StartHeartbeat()
 	}
 
@@ -332,9 +332,9 @@ func (a *App) Login(args []string) error {
 	}
 	time.Sleep(2 * time.Second)
 	if !a.CheckNetwork() {
-		return errors.New("认证流程已提交，但联网检测仍未通过")
+		return errors.New("auth flow submitted but connectivity check still failed")
 	}
-	a.log("INFO", "认证成功，网络已连通")
+	a.log("INFO", "Auth successful, network is connected")
 	return a.StartHeartbeat()
 }
 
@@ -349,42 +349,42 @@ func (a *App) ensureLoginConfig(args []string) error {
 	if a.cfg.Username != "" && a.cfg.Password != "" {
 		return nil
 	}
-	a.log("INFO", "未配置账号密码，先进入交互式配置")
+	a.log("INFO", "No credentials configured, entering interactive setup")
 	if err := a.Init(); err != nil {
 		return err
 	}
 	_ = a.LoadConfig()
 	if a.cfg.Username == "" || a.cfg.Password == "" {
-		return errors.New("账号密码仍为空，无法登录")
+		return errors.New("credentials are still empty, cannot login")
 	}
 	return nil
 }
 
 func (a *App) Authenticate() error {
 	if loginURL := a.DetectCaptiveLoginURL(); loginURL != "" {
-		a.log("INFO", "检测到校园网 SSO 登录入口: %s", safeShortURL(loginURL, 180))
+		a.log("INFO", "Detected campus SSO login entry: %s", safeShortURL(loginURL, 180))
 		return a.LoginSSO(loginURL)
 	}
 
 	redirect, online, err := a.TriggerPortal()
 	if err != nil {
-		a.log("WARN", "触发 Portal 失败: %v", err)
+		a.log("WARN", "Trigger Portal failed: %v", err)
 	}
 	if online {
 		return nil
 	}
 	if redirect != "" {
-		a.log("INFO", "Portal 重定向: %s", safeShortURL(redirect, 120))
+		a.log("INFO", "Portal redirect: %s", safeShortURL(redirect, 120))
 		return a.LoginSSO(redirect)
 	}
-	a.log("INFO", "未拿到 Portal 重定向，尝试自助门户 OAuth 登录")
+	a.log("INFO", "No Portal redirect received, trying self-service OAuth login")
 	return a.LoginSelfPortal()
 }
 
 func (a *App) DetectCaptiveLoginURL() string {
 	resp, err := a.client.Get(a.cfg.CheckURL)
 	if err != nil {
-		a.log("WARN", "检测校园网 SSO 入口失败: %v", err)
+		a.log("WARN", "Detect campus SSO entry failed: %v", err)
 		return ""
 	}
 	io.Copy(io.Discard, resp.Body)
@@ -409,21 +409,21 @@ func (a *App) DetectCaptiveLoginURL() string {
 }
 
 func (a *App) TriggerPortal() (redirect string, online bool, err error) {
-	a.log("INFO", "触发 Portal: %s", a.cfg.ExternalURL)
+	a.log("INFO", "Trigger Portal: %s", a.cfg.ExternalURL)
 	req, err := http.NewRequest(http.MethodGet, a.cfg.ExternalURL, nil)
 	if err != nil {
 		return "", false, err
 	}
 	resp, err := a.noFollow.Do(req)
 	if err != nil {
-		a.log("WARN", "Portal 触发请求失败: %v", err)
+		a.log("WARN", "Portal trigger request failed: %v", err)
 		if a.CheckNetwork() {
 			return "", true, nil
 		}
 		return "", false, err
 	}
 	defer resp.Body.Close()
-	a.log("INFO", "Portal 触发响应: HTTP %d", resp.StatusCode)
+	a.log("INFO", "Portal trigger response: HTTP %d", resp.StatusCode)
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		loc := resp.Header.Get("Location")
 		a.log("INFO", "Portal Location: %s", safeShortURL(loc, 160))
@@ -439,22 +439,22 @@ func (a *App) TriggerPortal() (redirect string, online bool, err error) {
 
 func (a *App) LoginSelfPortal() error {
 	start := strings.TrimRight(a.cfg.PortalBase, "/") + "/oauth2/authorization/custom-self"
-	a.log("INFO", "OAuth2 授权: %s", start)
+	a.log("INFO", "OAuth2 authorization: %s", start)
 	redir1, err := a.getRedirect(start)
 	if err != nil {
-		return fmt.Errorf("OAuth2 授权失败: %w", err)
+		return fmt.Errorf("OAuth2 authorization failed: %w", err)
 	}
 	redir1 = absolutize(a.cfg.PortalBase, redir1)
-	a.log("INFO", "OAuth2 第一次重定向: %s", safeShortURL(redir1, 160))
+	a.log("INFO", "OAuth2 first redirect: %s", safeShortURL(redir1, 160))
 
 	redir2, err := a.getRedirect(redir1)
 	if err != nil {
 		// Some deployments return the SSO login page directly here.
-		a.log("WARN", "CAS 重定向未返回 302，尝试直接使用当前 URL: %v", err)
+		a.log("WARN", "CAS redirect did not return 302, trying current URL directly: %v", err)
 		return a.LoginSSO(redir1)
 	}
 	redir2 = absolutize(a.cfg.PortalBase, redir2)
-	a.log("INFO", "OAuth2 第二次重定向: %s", safeShortURL(redir2, 160))
+	a.log("INFO", "OAuth2 second redirect: %s", safeShortURL(redir2, 160))
 	return a.LoginSSO(redir2)
 }
 
@@ -467,18 +467,18 @@ func (a *App) getRedirect(u string) (string, error) {
 	loc := resp.Header.Get("Location")
 	a.log("INFO", "GET %s -> HTTP %d Location=%s", safeShortURL(u, 120), resp.StatusCode, safeShortURL(loc, 160))
 	if loc == "" {
-		return "", fmt.Errorf("HTTP %d 无 Location", resp.StatusCode)
+		return "", fmt.Errorf("HTTP %d no Location", resp.StatusCode)
 	}
 	return loc, nil
 }
 
 func (a *App) LoginSSO(ssoURL string) error {
-	a.log("INFO", "获取 SSO 登录页: %s", safeShortURL(ssoURL, 180))
+	a.log("INFO", "Fetching SSO login page: %s", safeShortURL(ssoURL, 180))
 	resp, err := a.client.Get(ssoURL)
 	if err != nil {
 		return err
 	}
-	a.log("INFO", "SSO 登录页响应: HTTP %d final=%s", resp.StatusCode, safeShortURL(resp.Request.URL.String(), 180))
+	a.log("INFO", "SSO login page response: HTTP %d final=%s", resp.StatusCode, safeShortURL(resp.Request.URL.String(), 180))
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
@@ -487,10 +487,10 @@ func (a *App) LoginSSO(ssoURL string) error {
 	html := string(body)
 	croypto := extractElement(html, "login-croypto")
 	execution := extractElement(html, "login-page-flowkey")
-	a.log("INFO", "SSO 参数: login-croypto_len=%d execution_len=%d", len(croypto), len(execution))
+	a.log("INFO", "SSO params: login-croypto_len=%d execution_len=%d", len(croypto), len(execution))
 	if croypto == "" || execution == "" {
-		a.log("ERROR", "SSO 页面片段: %s", short(stripHTML(html), 500))
-		return errors.New("无法从 SSO 页面提取 login-croypto/login-page-flowkey")
+		a.log("ERROR", "SSO page fragment: %s", short(stripHTML(html), 500))
+		return errors.New("cannot extract login-croypto/login-page-flowkey from SSO page")
 	}
 
 	encPass, err := encryptLoginPassword(a.cfg.Password, croypto)
@@ -510,7 +510,7 @@ func (a *App) LoginSSO(ssoURL string) error {
 	form.Set("captcha_payload", "")
 	form.Set("rememberMe", "true")
 
-	a.log("INFO", "提交 SSO 登录...")
+	a.log("INFO", "Submitting SSO login...")
 	req, err := http.NewRequest(http.MethodPost, ssoURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
@@ -525,54 +525,54 @@ func (a *App) LoginSSO(ssoURL string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	a.log("INFO", "登录响应: HTTP %d", resp.StatusCode)
-	a.log("INFO", "登录响应 Location: %s", safeShortURL(resp.Header.Get("Location"), 180))
+	a.log("INFO", "Login response: HTTP %d", resp.StatusCode)
+	a.log("INFO", "Login response Location: %s", safeShortURL(resp.Header.Get("Location"), 180))
 
 	if resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusSeeOther {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		bodyText := stripHTML(string(msg))
-		a.log("ERROR", "登录失败响应片段: %s", short(bodyText, 800))
-		return fmt.Errorf("登录未返回 302，HTTP %d: %s", resp.StatusCode, bodyText)
+		a.log("ERROR", "Login failed response fragment: %s", short(bodyText, 800))
+		return fmt.Errorf("login did not return 302, HTTP %d: %s", resp.StatusCode, bodyText)
 	}
 	loc := resp.Header.Get("Location")
 	if loc == "" {
-		return errors.New("登录 302 响应缺少 Location")
+		return errors.New("login 302 response missing Location")
 	}
 	loc = absolutize(ssoURL, loc)
-	a.log("INFO", "跟随认证回调: %s", safeShortURL(loc, 120))
+	a.log("INFO", "Following auth callback: %s", safeShortURL(loc, 120))
 	finalResp, err := a.client.Get(loc)
 	if err != nil {
 		return err
 	}
 	callbackBody, _ := io.ReadAll(io.LimitReader(finalResp.Body, 8192))
 	finalResp.Body.Close()
-	a.log("INFO", "认证回调响应: HTTP %d final=%s", finalResp.StatusCode, safeShortURL(finalResp.Request.URL.String(), 180))
+	a.log("INFO", "Auth callback response: HTTP %d final=%s", finalResp.StatusCode, safeShortURL(finalResp.Request.URL.String(), 180))
 	bodyText := stripHTML(string(callbackBody))
 	if bodyText != "" {
-		a.debugf("认证回调响应片段: %s", short(bodyText, 1000))
+		a.debugf("Auth callback response fragment: %s", short(bodyText, 1000))
 	}
 	if strings.Contains(finalResp.Request.URL.Path, "/portal/portal-main") {
 		if err := a.CompletePortalMain(finalResp.Request.URL.String()); err != nil {
-			a.log("WARN", "portal-main 完成认证失败: %v", err)
+			a.log("WARN", "portal-main complete auth failed: %v", err)
 		}
 	}
 	if nextURL := extractHTMLRedirect(string(callbackBody)); nextURL != "" {
 		nextURL = absolutize(finalResp.Request.URL.String(), nextURL)
-		a.log("INFO", "跟随页面内跳转: %s", safeShortURL(nextURL, 180))
+		a.log("INFO", "Following in-page redirect: %s", safeShortURL(nextURL, 180))
 		nextResp, err := a.client.Get(nextURL)
 		if err != nil {
-			a.log("WARN", "页面内跳转失败: %v", err)
+			a.log("WARN", "In-page redirect failed: %v", err)
 		} else {
 			nextBody, _ := io.ReadAll(io.LimitReader(nextResp.Body, 8192))
 			nextResp.Body.Close()
-			a.log("INFO", "页面内跳转响应: HTTP %d final=%s", nextResp.StatusCode, safeShortURL(nextResp.Request.URL.String(), 180))
+			a.log("INFO", "In-page redirect response: HTTP %d final=%s", nextResp.StatusCode, safeShortURL(nextResp.Request.URL.String(), 180))
 			nextText := stripHTML(string(nextBody))
 			if nextText != "" {
-				a.debugf("页面内跳转响应片段: %s", short(nextText, 1000))
+				a.debugf("In-page redirect response fragment: %s", short(nextText, 1000))
 			}
 			if strings.Contains(nextResp.Request.URL.Path, "/portal/portal-main") {
 				if err := a.CompletePortalMain(nextResp.Request.URL.String()); err != nil {
-					a.log("WARN", "portal-main 完成认证失败: %v", err)
+					a.log("WARN", "portal-main complete auth failed: %v", err)
 				}
 			}
 		}
@@ -588,7 +588,7 @@ func (a *App) CompletePortalMain(portalURL string) error {
 	q := u.Query()
 	sessionID := q.Get("sessionId")
 	if sessionID == "" {
-		return errors.New("portal-main URL 缺少 sessionId")
+		return errors.New("portal-main URL is missing sessionId")
 	}
 	customPageID := q.Get("customPageId")
 	if customPageID == "" {
@@ -598,20 +598,20 @@ func (a *App) CompletePortalMain(portalURL string) error {
 	ssoURL := strings.TrimRight(a.cfg.PortalBase, "/") + "/cas-sso/login?" +
 		"flowSessionId=" + url.QueryEscape(sessionID) +
 		"&customPageId=" + url.QueryEscape(customPageID) +
-		"&preview=false&appType=normal&language=zh-CN&showIdentitySwitch=true" +
+		"&preview=false&appType=normal&language=en-US&showIdentitySwitch=true" +
 		"&timer=" + strconv.FormatInt(timer, 10)
 	a.log("INFO", "portal-main sessionId=%s customPageId=%s", sessionID, customPageID)
-	a.log("INFO", "提交 portal-main SSO: %s", safeShortURL(ssoURL, 180))
+	a.log("INFO", "Submitting portal-main SSO: %s", safeShortURL(ssoURL, 180))
 	return a.LoginSSO(ssoURL)
 }
 
 func encryptLoginPassword(password, keyB64 string) (string, error) {
 	key, err := base64.StdEncoding.DecodeString(keyB64)
 	if err != nil {
-		return "", fmt.Errorf("解码 login-croypto 失败: %w", err)
+		return "", fmt.Errorf("decode login-croypto failed: %w", err)
 	}
 	if len(key) != 16 && len(key) != 32 {
-		return "", fmt.Errorf("不支持的 AES 密钥长度: %d", len(key))
+		return "", fmt.Errorf("unsupported AES key length: %d", len(key))
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -638,7 +638,7 @@ func encryptECB(dst, src []byte, block cipher.Block) {
 }
 
 func (a *App) CheckNetwork() bool {
-	a.log("INFO", "联网检测: %s", a.cfg.CheckURL)
+	a.log("INFO", "Connectivity check: %s", a.cfg.CheckURL)
 	client := &http.Client{
 		Timeout: 10 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -650,12 +650,12 @@ func (a *App) CheckNetwork() bool {
 	}
 	resp, err := client.Get(a.cfg.CheckURL)
 	if err != nil {
-		a.log("WARN", "联网检测请求失败: %v", err)
+		a.log("WARN", "Connectivity check request failed: %v", err)
 		return false
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	a.log("INFO", "联网检测响应: HTTP %d final=%s", resp.StatusCode, safeShortURL(resp.Request.URL.String(), 180))
+	a.log("INFO", "Connectivity check response: HTTP %d final=%s", resp.StatusCode, safeShortURL(resp.Request.URL.String(), 180))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false
 	}
@@ -666,30 +666,30 @@ func (a *App) CheckNetwork() bool {
 	}
 	ok := checkHost == "" || finalHost == checkHost || strings.HasSuffix(finalHost, "."+checkHost)
 	if !ok {
-		a.log("WARN", "联网检测最终主机不匹配: want=%s got=%s", checkHost, finalHost)
+		a.log("WARN", "Connectivity check final host mismatch: want=%s got=%s", checkHost, finalHost)
 	}
 	return ok
 }
 
 func (a *App) Check() error {
 	if a.CheckNetwork() {
-		a.log("INFO", "检测结果: 在线")
+		a.log("INFO", "Check result: online")
 		return nil
 	}
-	a.log("WARN", "检测结果: 离线")
-	return errors.New("网络不可用")
+	a.log("WARN", "Check result: offline")
+	return errors.New("network unavailable")
 }
 
 func (a *App) Status() error {
 	if pid, ok := a.heartbeatPID(); ok {
-		fmt.Printf("心跳守护: 运行中 (PID: %d)\n", pid)
+		fmt.Printf("Heartbeat daemon: running (PID: %d)\n", pid)
 	} else {
-		fmt.Println("心跳守护: 未运行")
+		fmt.Println("Heartbeat daemon: not running")
 	}
 	if a.CheckNetwork() {
-		fmt.Println("网络状态: 在线")
+		fmt.Println("Network status: online")
 	} else {
-		fmt.Println("网络状态: 离线")
+		fmt.Println("Network status: offline")
 	}
 	return nil
 }
@@ -705,21 +705,21 @@ func (a *App) Heartbeat() error {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sig
-		a.log("INFO", "心跳守护退出")
+		a.log("INFO", "Heartbeat daemon exiting")
 		os.Remove(a.pidFile)
 		os.Exit(0)
 	}()
 
-	a.log("INFO", "心跳守护启动，间隔 %s", a.cfg.HeartbeatInterval)
+	a.log("INFO", "Heartbeat daemon started, interval %s", a.cfg.HeartbeatInterval)
 	for {
 		if a.CheckNetwork() {
-			a.log("INFO", "心跳: 网络正常")
+			a.log("INFO", "Heartbeat: network OK")
 		} else {
-			a.log("WARN", "心跳: 网络异常，尝试重新登录")
+			a.log("WARN", "Heartbeat: network down, attempting re-login")
 			if err := a.Authenticate(); err != nil {
-				a.log("ERROR", "重连失败: %v", err)
+				a.log("ERROR", "Re-login failed: %v", err)
 			} else {
-				a.log("INFO", "重连流程完成")
+				a.log("INFO", "Re-login flow completed")
 			}
 		}
 		time.Sleep(a.cfg.HeartbeatInterval)
@@ -728,7 +728,7 @@ func (a *App) Heartbeat() error {
 
 func (a *App) StartHeartbeat() error {
 	if pid, ok := a.heartbeatPID(); ok && processAlive(pid) {
-		a.log("INFO", "心跳守护已在运行 (PID: %d)", pid)
+		a.log("INFO", "Heartbeat daemon already running (PID: %d)", pid)
 		return nil
 	}
 	exe, err := os.Executable()
@@ -742,14 +742,14 @@ func (a *App) StartHeartbeat() error {
 		return err
 	}
 	_ = os.WriteFile(a.pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644)
-	a.log("INFO", "心跳守护已启动 (PID: %d)", cmd.Process.Pid)
+	a.log("INFO", "Heartbeat daemon started (PID: %d)", cmd.Process.Pid)
 	return cmd.Process.Release()
 }
 
 func (a *App) StopHeartbeat() error {
 	pid, ok := a.heartbeatPID()
 	if !ok {
-		a.log("INFO", "心跳守护未运行")
+		a.log("INFO", "Heartbeat daemon not running")
 		return nil
 	}
 	proc, err := os.FindProcess(pid)
@@ -757,7 +757,7 @@ func (a *App) StopHeartbeat() error {
 		_ = proc.Signal(syscall.SIGTERM)
 	}
 	_ = os.Remove(a.pidFile)
-	a.log("INFO", "心跳守护已停止 (PID: %d)", pid)
+	a.log("INFO", "Heartbeat daemon stopped (PID: %d)", pid)
 	return nil
 }
 
@@ -780,7 +780,7 @@ func processAlive(pid int) bool {
 
 func (a *App) Logout() error {
 	_ = a.StopHeartbeat()
-	a.log("INFO", "执行 SSO/CAS/eportal 登出")
+	a.log("INFO", "Performing SSO/CAS/eportal logout")
 	closeResp(a.client.Get(a.cfg.SSOLogoutURL))
 	closeResp(a.client.Get(strings.TrimRight(a.cfg.PortalBase, "/") + "/cas-sso/logout?service=" + url.QueryEscape(strings.TrimRight(a.cfg.PortalBase, "/")+"/portal/pc/offlineSuccess")))
 	req, _ := http.NewRequest(http.MethodPost, strings.TrimRight(a.cfg.PortalBase, "/")+"/eportal/network/offline", strings.NewReader("{}"))
@@ -804,9 +804,9 @@ func (a *App) CaptureLogin() error {
 	tcpdumpLog := filepath.Join(a.dir, "gologin-"+ts+".tcpdump.log")
 	filter := "(host 1.1.1.3 or host 172.16.254.21 or port 80 or port 443)"
 
-	a.log("INFO", "抓包接口: %s", iface)
-	a.log("INFO", "抓包文件: %s", pcapPath)
-	a.log("INFO", "抓包过滤: %s", filter)
+	a.log("INFO", "Capture interface: %s", iface)
+	a.log("INFO", "Capture file: %s", pcapPath)
+	a.log("INFO", "Capture filter: %s", filter)
 
 	logFile, _ := os.OpenFile(tcpdumpLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if logFile != nil {
@@ -817,9 +817,9 @@ func (a *App) CaptureLogin() error {
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动 tcpdump 失败: %w", err)
+		return fmt.Errorf("failed to start tcpdump: %w", err)
 	}
-	a.log("INFO", "tcpdump 已启动 PID=%d", cmd.Process.Pid)
+	a.log("INFO", "tcpdump started PID=%d", cmd.Process.Pid)
 	time.Sleep(1200 * time.Millisecond)
 
 	loginErr := a.Login(nil)
@@ -835,12 +835,12 @@ func (a *App) CaptureLogin() error {
 		<-done
 	}
 
-	a.log("INFO", "抓包结束: %s", pcapPath)
+	a.log("INFO", "Capture finished: %s", pcapPath)
 	if out, err := exec.Command("tcpdump", "-A", "-nn", "-r", pcapPath).CombinedOutput(); err == nil {
 		_ = os.WriteFile(textPath, out, 0600)
-		a.log("INFO", "抓包文本: %s", textPath)
+		a.log("INFO", "Capture text: %s", textPath)
 	} else {
-		a.log("WARN", "导出抓包文本失败: %v", err)
+		a.log("WARN", "Failed to export capture text: %v", err)
 	}
 	if loginErr != nil {
 		return loginErr
@@ -864,7 +864,7 @@ func defaultInterface() (string, error) {
 			return name, nil
 		}
 	}
-	return "", errors.New("无法确定默认网卡，请确认 route/ifconfig 可用")
+	return "", errors.New("cannot determine default interface, verify route/ifconfig is available")
 }
 
 func closeResp(resp *http.Response, err error) {
@@ -1009,17 +1009,17 @@ func fatal(err error) {
 }
 
 func printHelp() {
-	fmt.Println(`校园网认证 Go 版
+	fmt.Println(`Campus Network Auth (Go)
 
-用法:
-  gologin init                 交互式配置
-  gologin login [账号] [密码]   登录并启动心跳；未配置时先交互配置
-  gologin check                检测网络
-  gologin status               查看状态
-  gologin heartbeat            前台心跳守护
-  gologin stop                 停止心跳
-  gologin logout               登出并停止心跳
-  gologin logpath              打印日志文件路径
-  gologin capture              抓包并执行一次登录
+Usage:
+  gologin init                   Interactive configuration
+  gologin login [user] [pass]    Login and start heartbeat; runs init if no config
+  gologin check                  Check connectivity
+  gologin status                 Show status
+  gologin heartbeat              Run heartbeat daemon in foreground
+  gologin stop                   Stop heartbeat daemon
+  gologin logout                 Logout and stop heartbeat
+  gologin logpath                Print log file path
+  gologin capture                Capture packets and perform a login
 `)
 }
