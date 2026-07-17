@@ -7,17 +7,22 @@ import (
 	"crypto/cipher"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/smtp"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,13 +30,27 @@ import (
 )
 
 const (
-	defaultPortalBase  = "http://172.16.254.21"
-	defaultExternalURL = "http://123.123.123.123/"
-	defaultCheckURL    = "http://www.baidu.com"
-	defaultSSOLogout   = "https://sso.scetc.edu.cn/logout"
+	defaultPortalBase        = "http://172.16.254.21"
+	defaultExternalURL       = "http://123.123.123.123/"
+	defaultCheckURL          = "http://www.baidu.com"
+	defaultSSOLogout         = "https://sso.scetc.edu.cn/logout"
+	defaultSMTPHost          = "smtp.163.com"
+	defaultSMTPPort          = 465
+	defaultSenderEmail       = "bingheyuxing@163.com"
+	accountMaxAttempts       = 3
+	accountRetryDelay        = 5 * time.Second
+	heartbeatAccountIndexEnv = "GOLOGIN_ACCOUNT_INDEX"
 )
 
+const accountPoolConfigExample = `CAMPUS_ACCOUNT_POOL='[{"username":"account1","password":"password1"},{"username":"account2","password":"password2"}]'`
+
+type CampusAccount struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
 type Config struct {
+	Accounts          []CampusAccount
 	Username          string
 	Password          string
 	PortalBase        string
@@ -40,16 +59,34 @@ type Config struct {
 	SSOLogoutURL      string
 	HeartbeatInterval time.Duration
 	LogFile           string
+	SMTPHost          string
+	SMTPPort          int
+	SMTPUsername      string
+	SMTPPassword      string
+	MailFrom          string
+	MailTo            string
 }
 
 type App struct {
-	dir      string
-	confFile string
-	pidFile  string
-	logFile  string
-	cfg      Config
-	client   *http.Client
-	noFollow *http.Client
+	dir                 string
+	confFile            string
+	pidFile             string
+	logFile             string
+	cfg                 Config
+	currentAccountIndex int
+	client              *http.Client
+	noFollow            *http.Client
+}
+
+type AccountLoginResult struct {
+	AccountIndex int
+	Attempts     int
+	SwitchedFrom string
+}
+
+type InterfaceIP struct {
+	Name string
+	IP   string
 }
 
 func main() {
@@ -77,7 +114,7 @@ func main() {
 		runErr = app.Heartbeat()
 	case "stop":
 		runErr = app.StopHeartbeat()
-	case "logout":
+	case "logout", "logiut":
 		runErr = app.Logout()
 	case "logpath":
 		fmt.Println(app.logFile)
@@ -135,6 +172,8 @@ func NewApp() (*App, error) {
 			app.cfg.LogFile = filepath.Join(app.dir, app.cfg.LogFile)
 		}
 		app.logFile = app.cfg.LogFile
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	_ = app.ensureLogFile()
 	return app, nil
@@ -166,8 +205,12 @@ func defaultConfig(dir string) Config {
 		ExternalURL:       defaultExternalURL,
 		CheckURL:          defaultCheckURL,
 		SSOLogoutURL:      defaultSSOLogout,
-		HeartbeatInterval: 30 * time.Second,
+		HeartbeatInterval: 5 * time.Minute,
 		LogFile:           filepath.Join(dir, "campus.log"),
+		SMTPHost:          defaultSMTPHost,
+		SMTPPort:          defaultSMTPPort,
+		SMTPUsername:      defaultSenderEmail,
+		MailFrom:          defaultSenderEmail,
 	}
 }
 
@@ -178,6 +221,9 @@ func (a *App) LoadConfig() error {
 	}
 	defer f.Close()
 
+	a.cfg.Accounts = nil
+	a.cfg.Username = ""
+	a.cfg.Password = ""
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -191,10 +237,12 @@ func (a *App) LoadConfig() error {
 		key = strings.TrimSpace(key)
 		val = cleanConfValue(strings.TrimSpace(val))
 		switch key {
-		case "CAMPUS_USERNAME":
-			a.cfg.Username = val
-		case "CAMPUS_PASSWORD":
-			a.cfg.Password = val
+		case "CAMPUS_ACCOUNT_POOL":
+			accounts, err := parseAccountPool(val)
+			if err != nil {
+				return err
+			}
+			a.cfg.Accounts = accounts
 		case "PORTAL_BASE":
 			a.cfg.PortalBase = val
 		case "EXTERNAL_URL":
@@ -211,9 +259,67 @@ func (a *App) LoadConfig() error {
 			if val != "" {
 				a.cfg.LogFile = val
 			}
+		case "SMTP_HOST":
+			if val != "" {
+				a.cfg.SMTPHost = val
+			}
+		case "SMTP_PORT":
+			if n, err := strconv.Atoi(val); err == nil && n > 0 {
+				a.cfg.SMTPPort = n
+			}
+		case "SMTP_USERNAME":
+			if val != "" {
+				a.cfg.SMTPUsername = val
+			}
+		case "SMTP_PASSWORD":
+			if val != "" {
+				a.cfg.SMTPPassword = val
+			}
+		case "MAIL_FROM":
+			if val != "" {
+				a.cfg.MailFrom = val
+			}
+		case "MAIL_TO":
+			a.cfg.MailTo = val
 		}
 	}
-	return sc.Err()
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if len(a.cfg.Accounts) == 0 {
+		a.currentAccountIndex = -1
+		return nil
+	}
+	return a.activateAccount(0)
+}
+
+func parseAccountPool(raw string) ([]CampusAccount, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" {
+		return []CampusAccount{}, nil
+	}
+
+	var accounts []CampusAccount
+	if err := json.Unmarshal([]byte(raw), &accounts); err != nil {
+		return nil, invalidAccountPoolError(err.Error())
+	}
+	if accounts == nil {
+		return nil, invalidAccountPoolError("value must be a JSON array")
+	}
+	for i, account := range accounts {
+		if strings.TrimSpace(account.Username) == "" {
+			return nil, invalidAccountPoolError(fmt.Sprintf("account %d has an empty username", i+1))
+		}
+		if account.Password == "" {
+			return nil, invalidAccountPoolError(fmt.Sprintf("account %d has an empty password", i+1))
+		}
+		accounts[i].Username = strings.TrimSpace(account.Username)
+	}
+	return accounts, nil
+}
+
+func invalidAccountPoolError(detail string) error {
+	return fmt.Errorf("invalid CAMPUS_ACCOUNT_POOL: %s; correct example: %s", detail, accountPoolConfigExample)
 }
 
 func cleanConfValue(v string) string {
@@ -234,16 +340,37 @@ func cleanConfValue(v string) string {
 }
 
 func (a *App) SaveConfig() error {
+	poolJSON, err := marshalAccountPool(a.cfg.Accounts)
+	if err != nil {
+		return err
+	}
 	var b strings.Builder
 	fmt.Fprintln(&b, "# gologin configuration file")
-	fmt.Fprintf(&b, "CAMPUS_USERNAME='%s'\n", escapeConf(a.cfg.Username))
-	fmt.Fprintf(&b, "CAMPUS_PASSWORD='%s'\n", escapeConf(a.cfg.Password))
+	fmt.Fprintf(&b, "CAMPUS_ACCOUNT_POOL='%s'\n", poolJSON)
 	fmt.Fprintf(&b, "PORTAL_BASE='%s'\n", escapeConf(a.cfg.PortalBase))
 	fmt.Fprintf(&b, "EXTERNAL_URL='%s'\n", escapeConf(a.cfg.ExternalURL))
 	fmt.Fprintf(&b, "CHECK_URL='%s'\n", escapeConf(a.cfg.CheckURL))
+	fmt.Fprintf(&b, "SSO_LOGOUT_URL='%s'\n", escapeConf(a.cfg.SSOLogoutURL))
 	fmt.Fprintf(&b, "HEARTBEAT_INTERVAL=%d\n", int(a.cfg.HeartbeatInterval/time.Second))
 	fmt.Fprintf(&b, "LOG_FILE='%s'\n", escapeConf(a.cfg.LogFile))
+	fmt.Fprintf(&b, "SMTP_HOST='%s'\n", escapeConf(a.cfg.SMTPHost))
+	fmt.Fprintf(&b, "SMTP_PORT=%d\n", a.cfg.SMTPPort)
+	fmt.Fprintf(&b, "SMTP_USERNAME='%s'\n", escapeConf(a.cfg.SMTPUsername))
+	fmt.Fprintf(&b, "SMTP_PASSWORD='%s'\n", escapeConf(a.cfg.SMTPPassword))
+	fmt.Fprintf(&b, "MAIL_FROM='%s'\n", escapeConf(a.cfg.MailFrom))
+	fmt.Fprintf(&b, "MAIL_TO='%s'\n", escapeConf(a.cfg.MailTo))
 	return os.WriteFile(a.confFile, []byte(b.String()), 0600)
+}
+
+func marshalAccountPool(accounts []CampusAccount) (string, error) {
+	if accounts == nil {
+		accounts = []CampusAccount{}
+	}
+	b, err := json.Marshal(accounts)
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(string(b), "'", `\u0027`), nil
 }
 
 func escapeConf(s string) string {
@@ -256,8 +383,13 @@ func (a *App) Init() error {
 	fmt.Println("  Campus Network Auth - Go Configuration")
 	fmt.Println("========================================")
 
-	a.cfg.Username = prompt(reader, "Campus account", a.cfg.Username)
-	a.cfg.Password = promptSecret(reader, "Campus password", a.cfg.Password)
+	if err := a.configureAccountPool(reader); err != nil {
+		return err
+	}
+	a.cfg.MailTo = prompt(reader, "Recipient email", a.cfg.MailTo)
+	if strings.TrimSpace(a.cfg.MailTo) != "" && strings.TrimSpace(a.cfg.SMTPPassword) == "" {
+		a.cfg.SMTPPassword = promptSecret(reader, "Sender email authorization code (SMTP_PASSWORD)", a.cfg.SMTPPassword)
+	}
 	a.cfg.PortalBase = prompt(reader, "Portal URL", a.cfg.PortalBase)
 	a.cfg.CheckURL = prompt(reader, "Connectivity check URL", a.cfg.CheckURL)
 	interval := prompt(reader, "Heartbeat interval (seconds)", strconv.Itoa(int(a.cfg.HeartbeatInterval/time.Second)))
@@ -269,6 +401,43 @@ func (a *App) Init() error {
 	}
 	a.log("INFO", "Configuration saved to %s", a.confFile)
 	return nil
+}
+
+func (a *App) configureAccountPool(reader *bufio.Reader) error {
+	existing := append([]CampusAccount(nil), a.cfg.Accounts...)
+	accounts := make([]CampusAccount, 0, len(existing))
+	for i := 0; ; i++ {
+		var defaultUsername, defaultPassword string
+		if i < len(existing) {
+			defaultUsername = existing[i].Username
+			defaultPassword = existing[i].Password
+		}
+
+		username := ""
+		for username == "" {
+			username = strings.TrimSpace(prompt(reader, fmt.Sprintf("Campus account #%d", i+1), defaultUsername))
+			if username == "" {
+				fmt.Println("Campus account cannot be empty.")
+			}
+		}
+
+		password := ""
+		for password == "" {
+			password = promptSecret(reader, fmt.Sprintf("Campus password #%d", i+1), defaultPassword)
+			if password == "" {
+				fmt.Println("Campus password cannot be empty.")
+			}
+		}
+		accounts = append(accounts, CampusAccount{Username: username, Password: password})
+
+		moreExisting := i+1 < len(existing)
+		if !promptYesNo(reader, "Add another campus account", moreExisting) {
+			break
+		}
+	}
+
+	a.cfg.Accounts = accounts
+	return a.activateAccount(0)
 }
 
 func prompt(r *bufio.Reader, label, def string) string {
@@ -302,6 +471,46 @@ func promptSecret(r *bufio.Reader, label, def string) string {
 	return text
 }
 
+func promptYesNo(r *bufio.Reader, label string, def bool) bool {
+	for {
+		if def {
+			fmt.Printf("%s [Y/n]: ", label)
+		} else {
+			fmt.Printf("%s [y/N]: ", label)
+		}
+		text, _ := r.ReadString('\n')
+		text = strings.ToLower(strings.TrimSpace(text))
+		if text == "" {
+			return def
+		}
+		switch text {
+		case "y", "yes":
+			return true
+		case "n", "no":
+			return false
+		default:
+			fmt.Println("Please answer y or n.")
+		}
+	}
+}
+
+func (a *App) activateAccount(index int) error {
+	if len(a.cfg.Accounts) == 0 {
+		a.currentAccountIndex = -1
+		a.cfg.Username = ""
+		a.cfg.Password = ""
+		return errors.New("campus account pool is empty")
+	}
+	if index < 0 || index >= len(a.cfg.Accounts) {
+		return fmt.Errorf("campus account index %d is out of range", index)
+	}
+	account := a.cfg.Accounts[index]
+	a.currentAccountIndex = index
+	a.cfg.Username = account.Username
+	a.cfg.Password = account.Password
+	return nil
+}
+
 func runStty(arg string) error {
 	cmd := exec.Command("stty", arg)
 	cmd.Stdin = os.Stdin
@@ -318,8 +527,7 @@ func (a *App) Login(args []string) error {
 	fmt.Println("========================================")
 	fmt.Println("  Campus Network Login (Go)")
 	fmt.Println("========================================")
-	fmt.Printf("  Account:  %s\n", a.cfg.Username)
-	fmt.Printf("  Password: %s\n", strings.Repeat("*", len([]rune(a.cfg.Password))))
+	fmt.Printf("  Account pool: %d accounts\n", len(a.cfg.Accounts))
 	fmt.Println("========================================")
 
 	if a.CheckNetwork() {
@@ -327,43 +535,124 @@ func (a *App) Login(args []string) error {
 		return a.StartHeartbeat()
 	}
 
-	if err := a.Authenticate(); err != nil {
+	result, err := a.authenticateAccountPool(a.currentAccountIndex, false)
+	if err != nil {
 		return err
 	}
-	time.Sleep(2 * time.Second)
-	if !a.CheckNetwork() {
-		return errors.New("auth flow submitted but connectivity check still failed")
-	}
-	a.log("INFO", "Auth successful, network is connected")
+	a.log("INFO", "Auth successful with account %s after %d attempt(s), network is connected", a.cfg.Username, result.Attempts)
 	return a.StartHeartbeat()
 }
 
 func (a *App) ensureLoginConfig(args []string) error {
-	_ = a.LoadConfig()
-	if len(args) >= 1 {
-		a.cfg.Username = args[0]
+	if len(args) > 0 {
+		return errors.New("login no longer accepts username/password arguments; configure CAMPUS_ACCOUNT_POOL in campus.conf")
 	}
-	if len(args) >= 2 {
-		a.cfg.Password = args[1]
+	configMissing := false
+	if err := a.LoadConfig(); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			configMissing = true
+		} else {
+			return err
+		}
 	}
-	if a.cfg.Username != "" && a.cfg.Password != "" {
+	if !configMissing && len(a.cfg.Accounts) > 0 {
 		return nil
 	}
-	a.log("INFO", "No credentials configured, entering interactive setup")
+	a.log("INFO", "Login configuration is incomplete, entering interactive setup")
 	if err := a.Init(); err != nil {
 		return err
 	}
-	_ = a.LoadConfig()
-	if a.cfg.Username == "" || a.cfg.Password == "" {
-		return errors.New("credentials are still empty, cannot login")
+	if err := a.LoadConfig(); err != nil {
+		return err
+	}
+	if len(a.cfg.Accounts) == 0 {
+		return fmt.Errorf("campus account pool is still empty; correct example: %s", accountPoolConfigExample)
+	}
+	if a.cfg.MailTo == "" {
+		a.log("WARN", "recipient email is empty; notification email will be disabled")
 	}
 	return nil
 }
 
+func (a *App) authenticateAccountPool(startIndex int, cleanupOnSwitch bool) (AccountLoginResult, error) {
+	result := AccountLoginResult{AccountIndex: -1}
+	if len(a.cfg.Accounts) == 0 {
+		return result, fmt.Errorf("campus account pool is empty; correct example: %s", accountPoolConfigExample)
+	}
+	if startIndex < 0 || startIndex >= len(a.cfg.Accounts) {
+		startIndex = 0
+	}
+
+	var lastErr error
+	previousFailedAccount := ""
+	for offset := 0; offset < len(a.cfg.Accounts); offset++ {
+		accountIndex := (startIndex + offset) % len(a.cfg.Accounts)
+		account := a.cfg.Accounts[accountIndex]
+		if offset > 0 && cleanupOnSwitch {
+			a.cleanupBeforeAccountSwitch(previousFailedAccount, account.Username)
+		}
+		if err := a.activateAccount(accountIndex); err != nil {
+			return result, err
+		}
+
+		for attempt := 1; attempt <= accountMaxAttempts; attempt++ {
+			result.Attempts++
+			if err := a.resetLoginSession(); err != nil {
+				return result, err
+			}
+			a.log("INFO", "Login attempt for account %s (%d/%d)", account.Username, attempt, accountMaxAttempts)
+
+			attemptErr := a.Authenticate()
+			if attemptErr == nil {
+				time.Sleep(2 * time.Second)
+				if a.CheckNetwork() {
+					result.AccountIndex = accountIndex
+					if offset > 0 {
+						result.SwitchedFrom = previousFailedAccount
+					}
+					return result, nil
+				}
+				attemptErr = errors.New("auth flow submitted but connectivity check still failed")
+			}
+
+			lastErr = attemptErr
+			a.log("WARN", "Login attempt failed for account %s (%d/%d): %v", account.Username, attempt, accountMaxAttempts, attemptErr)
+			a.log("INFO", "Waiting %s before the next login attempt", accountRetryDelay)
+			time.Sleep(accountRetryDelay)
+		}
+		previousFailedAccount = account.Username
+		if offset+1 < len(a.cfg.Accounts) {
+			nextIndex := (accountIndex + 1) % len(a.cfg.Accounts)
+			a.log("WARN", "Account %s failed %d times; switching to account %s", account.Username, accountMaxAttempts, a.cfg.Accounts[nextIndex].Username)
+		}
+	}
+
+	return result, fmt.Errorf("all %d campus accounts failed; last error: %w", len(a.cfg.Accounts), lastErr)
+}
+
+func (a *App) resetLoginSession() error {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return err
+	}
+	a.client.Jar = jar
+	a.noFollow.Jar = jar
+	return nil
+}
+
+func (a *App) cleanupBeforeAccountSwitch(fromAccount, toAccount string) {
+	a.log("INFO", "Cleaning up portal session before switching from account %s to account %s", fromAccount, toAccount)
+	if err := a.LogoutEPortal(); err != nil {
+		a.log("WARN", "Portal cleanup failed before account switch; continuing: %v", err)
+		return
+	}
+	a.log("INFO", "Portal cleanup completed before account switch")
+}
+
 func (a *App) Authenticate() error {
 	if loginURL := a.DetectCaptiveLoginURL(); loginURL != "" {
-		a.log("INFO", "Detected campus SSO login entry: %s", safeShortURL(loginURL, 180))
-		return a.LoginSSO(loginURL)
+		a.log("INFO", "Detected campus login entry: %s", safeShortURL(loginURL, 180))
+		return a.LoginEntry(loginURL)
 	}
 
 	redirect, online, err := a.TriggerPortal()
@@ -375,7 +664,7 @@ func (a *App) Authenticate() error {
 	}
 	if redirect != "" {
 		a.log("INFO", "Portal redirect: %s", safeShortURL(redirect, 120))
-		return a.LoginSSO(redirect)
+		return a.LoginEntry(redirect)
 	}
 	a.log("INFO", "No Portal redirect received, trying self-service OAuth login")
 	return a.LoginSelfPortal()
@@ -400,6 +689,12 @@ func (a *App) DetectCaptiveLoginURL() string {
 		return ""
 	}
 	if strings.Contains(finalURL, "/login") && strings.Contains(finalURL, "service=") {
+		return finalURL
+	}
+	if isEPortalIndexURL(finalURL) {
+		return finalURL
+	}
+	if isPortalMainURL(finalURL) {
 		return finalURL
 	}
 	if strings.Contains(finalHost, "sso.") {
@@ -451,11 +746,24 @@ func (a *App) LoginSelfPortal() error {
 	if err != nil {
 		// Some deployments return the SSO login page directly here.
 		a.log("WARN", "CAS redirect did not return 302, trying current URL directly: %v", err)
-		return a.LoginSSO(redir1)
+		return a.LoginEntry(redir1)
 	}
 	redir2 = absolutize(a.cfg.PortalBase, redir2)
 	a.log("INFO", "OAuth2 second redirect: %s", safeShortURL(redir2, 160))
-	return a.LoginSSO(redir2)
+	return a.LoginEntry(redir2)
+}
+
+func (a *App) LoginEntry(entryURL string) error {
+	if entryURL == "" {
+		return errors.New("login entry URL is empty")
+	}
+	if isEPortalIndexURL(entryURL) {
+		return a.LoginEPortal(entryURL)
+	}
+	if isPortalMainURL(entryURL) {
+		return a.CompletePortalMain(entryURL)
+	}
+	return a.LoginSSO(entryURL)
 }
 
 func (a *App) getRedirect(u string) (string, error) {
@@ -489,6 +797,15 @@ func (a *App) LoginSSO(ssoURL string) error {
 	execution := extractElement(html, "login-page-flowkey")
 	a.log("INFO", "SSO params: login-croypto_len=%d execution_len=%d", len(croypto), len(execution))
 	if croypto == "" || execution == "" {
+		if nextURL := extractHTMLRedirect(html); nextURL != "" {
+			nextURL = absolutize(resp.Request.URL.String(), nextURL)
+			if nextURL == resp.Request.URL.String() {
+				a.log("ERROR", "SSO page redirected to itself without login form")
+				return errors.New("SSO page redirected to itself without login-croypto/login-page-flowkey")
+			}
+			a.log("INFO", "SSO page returned in-page redirect: %s", safeShortURL(nextURL, 180))
+			return a.LoginEntry(nextURL)
+		}
 		a.log("ERROR", "SSO page fragment: %s", short(stripHTML(html), 500))
 		return errors.New("cannot extract login-croypto/login-page-flowkey from SSO page")
 	}
@@ -529,8 +846,8 @@ func (a *App) LoginSSO(ssoURL string) error {
 	a.log("INFO", "Login response Location: %s", safeShortURL(resp.Header.Get("Location"), 180))
 
 	if resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusSeeOther {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		bodyText := stripHTML(string(msg))
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 32768))
+		bodyText := summarizeLoginFailure(string(msg))
 		a.log("ERROR", "Login failed response fragment: %s", short(bodyText, 800))
 		return fmt.Errorf("login did not return 302, HTTP %d: %s", resp.StatusCode, bodyText)
 	}
@@ -559,20 +876,26 @@ func (a *App) LoginSSO(ssoURL string) error {
 	if nextURL := extractHTMLRedirect(string(callbackBody)); nextURL != "" {
 		nextURL = absolutize(finalResp.Request.URL.String(), nextURL)
 		a.log("INFO", "Following in-page redirect: %s", safeShortURL(nextURL, 180))
-		nextResp, err := a.client.Get(nextURL)
-		if err != nil {
-			a.log("WARN", "In-page redirect failed: %v", err)
-		} else {
-			nextBody, _ := io.ReadAll(io.LimitReader(nextResp.Body, 8192))
-			nextResp.Body.Close()
-			a.log("INFO", "In-page redirect response: HTTP %d final=%s", nextResp.StatusCode, safeShortURL(nextResp.Request.URL.String(), 180))
-			nextText := stripHTML(string(nextBody))
-			if nextText != "" {
-				a.debugf("In-page redirect response fragment: %s", short(nextText, 1000))
+		if isEPortalIndexURL(nextURL) || isPortalMainURL(nextURL) {
+			if err := a.LoginEntry(nextURL); err != nil {
+				a.log("WARN", "In-page redirect login continuation failed: %v", err)
 			}
-			if strings.Contains(nextResp.Request.URL.Path, "/portal/portal-main") {
-				if err := a.CompletePortalMain(nextResp.Request.URL.String()); err != nil {
-					a.log("WARN", "portal-main complete auth failed: %v", err)
+		} else {
+			nextResp, err := a.client.Get(nextURL)
+			if err != nil {
+				a.log("WARN", "In-page redirect failed: %v", err)
+			} else {
+				nextBody, _ := io.ReadAll(io.LimitReader(nextResp.Body, 8192))
+				nextResp.Body.Close()
+				a.log("INFO", "In-page redirect response: HTTP %d final=%s", nextResp.StatusCode, safeShortURL(nextResp.Request.URL.String(), 180))
+				nextText := stripHTML(string(nextBody))
+				if nextText != "" {
+					a.debugf("In-page redirect response fragment: %s", short(nextText, 1000))
+				}
+				if isEPortalIndexURL(nextResp.Request.URL.String()) || isPortalMainURL(nextResp.Request.URL.String()) {
+					if err := a.LoginEntry(nextResp.Request.URL.String()); err != nil {
+						a.log("WARN", "In-page redirect login continuation failed: %v", err)
+					}
 				}
 			}
 		}
@@ -603,6 +926,113 @@ func (a *App) CompletePortalMain(portalURL string) error {
 	a.log("INFO", "portal-main sessionId=%s customPageId=%s", sessionID, customPageID)
 	a.log("INFO", "Submitting portal-main SSO: %s", safeShortURL(ssoURL, 180))
 	return a.LoginSSO(ssoURL)
+}
+
+func (a *App) LoginEPortal(eportalURL string) error {
+	a.log("INFO", "Fetching eportal page: %s", safeShortURL(eportalURL, 180))
+	resp, err := a.client.Get(eportalURL)
+	if err != nil {
+		return err
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	finalURL := resp.Request.URL.String()
+	html := string(body)
+	a.log("INFO", "eportal page response: HTTP %d final=%s", resp.StatusCode, safeShortURL(finalURL, 180))
+	if text := stripHTML(html); text != "" {
+		a.debugf("eportal page fragment: %s", short(text, 1000))
+	}
+
+	if isPortalMainURL(finalURL) {
+		if err := a.CompletePortalMain(finalURL); err != nil {
+			a.log("WARN", "portal-main SSO failed, trying eportal direct login fallback: %v", err)
+			return a.SubmitEPortalLogin(eportalURL, finalURL, html)
+		}
+		return nil
+	}
+	if nextURL := extractHTMLRedirect(html); nextURL != "" {
+		nextURL = absolutize(finalURL, nextURL)
+		if nextURL != finalURL {
+			a.log("INFO", "eportal page returned in-page redirect: %s", safeShortURL(nextURL, 180))
+			return a.LoginEntry(nextURL)
+		}
+	}
+
+	return a.SubmitEPortalLogin(eportalURL, finalURL, html)
+}
+
+func (a *App) SubmitEPortalLogin(eportalURL, finalURL, htmlBody string) error {
+	u, err := url.Parse(finalURL)
+	if err != nil {
+		return err
+	}
+	original, originalErr := url.Parse(eportalURL)
+	queryString := ""
+	if originalErr == nil && isEPortalIndexURL(eportalURL) && original.RawQuery != "" {
+		queryString = original.RawQuery
+	}
+	if queryString == "" {
+		queryString = u.RawQuery
+	}
+	if queryString == "" {
+		if originalErr == nil {
+			queryString = original.RawQuery
+		}
+	}
+	origin := originOf(finalURL)
+	if origin == "" {
+		return fmt.Errorf("cannot build eportal login URL from %s", safeShortURL(finalURL, 180))
+	}
+	loginURL := strings.TrimRight(origin, "/") + "/eportal/InterFace.do?method=login"
+	service := extractEPortalService(htmlBody)
+	if service == "" {
+		service = u.Query().Get("service")
+	}
+	a.log("INFO", "Submitting eportal login: %s service=%s query_len=%d", safeShortURL(loginURL, 180), service, len(queryString))
+
+	form := url.Values{}
+	form.Set("userId", a.cfg.Username)
+	form.Set("password", a.cfg.Password)
+	form.Set("service", service)
+	form.Set("queryString", queryString)
+	form.Set("operatorPwd", "")
+	form.Set("operatorUserId", "")
+	form.Set("validcode", "")
+	form.Set("passwordEncrypt", "false")
+
+	req, err := http.NewRequest(http.MethodPost, loginURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+	req.Header.Set("Referer", finalURL)
+	req.Header.Set("Origin", origin)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+
+	loginResp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	loginBody, _ := io.ReadAll(io.LimitReader(loginResp.Body, 8192))
+	loginResp.Body.Close()
+	bodyText := strings.TrimSpace(string(loginBody))
+	a.log("INFO", "eportal login response: HTTP %d %s", loginResp.StatusCode, short(bodyText, 800))
+	if loginResp.StatusCode < 200 || loginResp.StatusCode >= 300 {
+		return fmt.Errorf("eportal login HTTP %d: %s", loginResp.StatusCode, bodyText)
+	}
+	lower := strings.ToLower(bodyText)
+	if strings.Contains(lower, `"result":"success"`) || strings.Contains(lower, `"result": "success"`) ||
+		strings.Contains(lower, `"success":true`) || strings.Contains(bodyText, "\u8ba4\u8bc1\u6210\u529f") {
+		return nil
+	}
+	if strings.Contains(lower, `"result":"fail"`) || strings.Contains(lower, `"result": "fail"`) ||
+		strings.Contains(bodyText, "\u8ba4\u8bc1\u5931\u8d25") || strings.Contains(bodyText, "\u5bc6\u7801\u9519\u8bef") {
+		return fmt.Errorf("eportal login failed: %s", short(stripHTML(bodyText), 800))
+	}
+	return nil
 }
 
 func encryptLoginPassword(password, keyB64 string) (string, error) {
@@ -641,6 +1071,10 @@ func (a *App) CheckNetwork() bool {
 	a.log("INFO", "Connectivity check: %s", a.cfg.CheckURL)
 	client := &http.Client{
 		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			Proxy:           http.ProxyFromEnvironment,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) > 10 {
 				return errors.New("too many redirects")
@@ -681,6 +1115,11 @@ func (a *App) Check() error {
 }
 
 func (a *App) Status() error {
+	if len(a.cfg.Accounts) > 0 {
+		fmt.Printf("Account pool: enabled, %d accounts\n", len(a.cfg.Accounts))
+	} else {
+		fmt.Println("Account pool: not configured")
+	}
 	if pid, ok := a.heartbeatPID(); ok {
 		fmt.Printf("Heartbeat daemon: running (PID: %d)\n", pid)
 	} else {
@@ -695,7 +1134,16 @@ func (a *App) Status() error {
 }
 
 func (a *App) Heartbeat() error {
-	_ = a.LoadConfig()
+	if err := a.LoadConfig(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if len(a.cfg.Accounts) == 0 {
+		return fmt.Errorf("campus account pool is empty; correct example: %s", accountPoolConfigExample)
+	}
+	startIndex := heartbeatStartAccountIndex(len(a.cfg.Accounts))
+	if err := a.activateAccount(startIndex); err != nil {
+		return err
+	}
 	if err := os.WriteFile(a.pidFile, []byte(strconv.Itoa(os.Getpid())), 0644); err != nil {
 		return err
 	}
@@ -710,17 +1158,51 @@ func (a *App) Heartbeat() error {
 		os.Exit(0)
 	}()
 
-	a.log("INFO", "Heartbeat daemon started, interval %s", a.cfg.HeartbeatInterval)
+	a.log("INFO", "Heartbeat daemon started, interval %s, current account %s", a.cfg.HeartbeatInterval, a.cfg.Username)
+	lastIPs, err := currentInterfaceIPs()
+	if err != nil {
+		a.log("WARN", "Collect interface IPs failed: %v", err)
+	}
+	lastFingerprint := interfaceIPFingerprint(lastIPs)
+	reloginAttempts := 0
+	a.notifyInterfaceIPs("heartbeat started", lastIPs, "", reloginAttempts)
+
 	for {
-		if a.CheckNetwork() {
+		online := a.CheckNetwork()
+		currentIPs, err := currentInterfaceIPs()
+		if err != nil {
+			a.log("WARN", "Collect interface IPs failed: %v", err)
+		}
+		currentFingerprint := interfaceIPFingerprint(currentIPs)
+		if err == nil && currentFingerprint != lastFingerprint {
+			a.log("INFO", "Interface IPv4 address changed")
+			a.notifyInterfaceIPs("interface IPv4 changed", currentIPs, fmt.Sprintf("Previous IPv4 snapshot:\n%s", formatInterfaceIPs(lastIPs)), reloginAttempts)
+			lastIPs = currentIPs
+			lastFingerprint = currentFingerprint
+		}
+
+		if online {
 			a.log("INFO", "Heartbeat: network OK")
 		} else {
 			a.log("WARN", "Heartbeat: network down, attempting re-login")
-			if err := a.Authenticate(); err != nil {
-				a.log("ERROR", "Re-login failed: %v", err)
-			} else {
-				a.log("INFO", "Re-login flow completed")
+			reloginAttempts++
+			result, err := a.authenticateAccountPool(a.currentAccountIndex, true)
+			if err != nil {
+				a.log("ERROR", "All campus accounts failed; heartbeat daemon is exiting: %v", err)
+				return err
 			}
+			a.log("INFO", "Re-login completed with account %s after %d attempt(s)", a.cfg.Username, result.Attempts)
+			refreshedIPs, err := currentInterfaceIPs()
+			if err != nil {
+				a.log("WARN", "Collect interface IPs failed after re-login: %v", err)
+			}
+			if result.SwitchedFrom != "" {
+				a.notifyAccountSwitchRecovery(result.SwitchedFrom, a.cfg.Username, refreshedIPs, reloginAttempts)
+			} else {
+				a.notifyInterfaceIPs("network re-login completed", refreshedIPs, "", reloginAttempts)
+			}
+			lastIPs = refreshedIPs
+			lastFingerprint = interfaceIPFingerprint(refreshedIPs)
 		}
 		time.Sleep(a.cfg.HeartbeatInterval)
 	}
@@ -736,6 +1218,7 @@ func (a *App) StartHeartbeat() error {
 		return err
 	}
 	cmd := exec.Command(exe, "heartbeat")
+	cmd.Env = environmentWithValue(os.Environ(), heartbeatAccountIndexEnv, strconv.Itoa(a.currentAccountIndex))
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
@@ -744,6 +1227,31 @@ func (a *App) StartHeartbeat() error {
 	_ = os.WriteFile(a.pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644)
 	a.log("INFO", "Heartbeat daemon started (PID: %d)", cmd.Process.Pid)
 	return cmd.Process.Release()
+}
+
+func heartbeatStartAccountIndex(accountCount int) int {
+	if accountCount <= 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(os.Getenv(heartbeatAccountIndexEnv))
+	index, err := strconv.Atoi(raw)
+	if err != nil || index < 0 || index >= accountCount {
+		return 0
+	}
+	return index
+}
+
+func environmentWithValue(environment []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(environment)+1)
+	for _, entry := range environment {
+		entryKey, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(entryKey, key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
 }
 
 func (a *App) StopHeartbeat() error {
@@ -778,16 +1286,519 @@ func processAlive(pid int) bool {
 	return proc.Signal(syscall.Signal(0)) == nil
 }
 
+func currentInterfaceIPs() ([]InterfaceIP, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var items []InterfaceIP
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			default:
+				continue
+			}
+			ip4 := ip.To4()
+			if ip4 == nil {
+				continue
+			}
+			items = append(items, InterfaceIP{Name: iface.Name, IP: ip4.String()})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Name == items[j].Name {
+			return items[i].IP < items[j].IP
+		}
+		return items[i].Name < items[j].Name
+	})
+	return items, nil
+}
+
+func interfaceIPFingerprint(items []InterfaceIP) string {
+	var parts []string
+	for _, item := range items {
+		parts = append(parts, item.Name+"="+item.IP)
+	}
+	return strings.Join(parts, "|")
+}
+
+func formatInterfaceIPs(items []InterfaceIP) string {
+	if len(items) == 0 {
+		return "(no non-loopback IPv4 address found)"
+	}
+	var b strings.Builder
+	for _, item := range items {
+		fmt.Fprintf(&b, "- %s: %s\n", item.Name, item.IP)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (a *App) notifyInterfaceIPs(reason string, items []InterfaceIP, extra string, attempts int) {
+	now := time.Now()
+	primaryIP := primaryInterfaceIP(items)
+	title, status, timeLabel := mailEventText(reason)
+	subject := fmt.Sprintf("[校园网] %s - %s", title, primaryIP)
+	body := a.buildNotificationHTML(status, timeLabel, now, items, primaryIP, attempts, extra)
+	if err := a.sendMail(subject, body); err != nil {
+		a.log("ERROR", "Send notification email failed: %v", err)
+		return
+	}
+	a.log("INFO", "Notification email sent: %s", reason)
+}
+
+func (a *App) notifyAccountSwitchRecovery(failedAccount, activeAccount string, items []InterfaceIP, attempts int) {
+	now := time.Now()
+	primaryIP := primaryInterfaceIP(items)
+	message := fmt.Sprintf("账号 %s 失败后已切换到账号 %s，并恢复网络", failedAccount, activeAccount)
+	subject := fmt.Sprintf("[校园网] 网络已恢复 - %s", primaryIP)
+	body := a.buildNotificationHTML("✅ "+message, "重连时间", now, items, primaryIP, attempts, "")
+	if err := a.sendMail(subject, body); err != nil {
+		a.log("ERROR", "Send account switch notification email failed: %v", err)
+		return
+	}
+	a.log("INFO", "Notification email sent: %s", message)
+}
+
+func (a *App) sendMail(subject, body string) error {
+	recipients := parseRecipients(a.cfg.MailTo)
+	if len(recipients) == 0 {
+		a.log("INFO", "MAIL_TO is empty, skip notification email")
+		return nil
+	}
+	host := strings.TrimSpace(a.cfg.SMTPHost)
+	username := strings.TrimSpace(a.cfg.SMTPUsername)
+	password := a.cfg.SMTPPassword
+	from := strings.TrimSpace(a.cfg.MailFrom)
+	if from == "" {
+		from = username
+	}
+	if host == "" || a.cfg.SMTPPort <= 0 || username == "" || password == "" || from == "" {
+		return errors.New("SMTP config incomplete; check SMTP_HOST/SMTP_PORT/SMTP_USERNAME/SMTP_PASSWORD/MAIL_FROM")
+	}
+
+	msg := buildMailMessage(from, recipients, subject, body)
+	addr := net.JoinHostPort(host, strconv.Itoa(a.cfg.SMTPPort))
+	auth := smtp.PlainAuth("", username, password, host)
+	if a.cfg.SMTPPort == 465 {
+		return sendMailTLS(addr, host, auth, from, recipients, msg)
+	}
+	return smtp.SendMail(addr, auth, from, recipients, msg)
+}
+
+func parseRecipients(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	var out []string
+	for _, field := range fields {
+		field = strings.TrimSpace(field)
+		if field != "" {
+			out = append(out, field)
+		}
+	}
+	return out
+}
+
+func buildMailMessage(from string, to []string, subject, body string) []byte {
+	fromHeader := formatMailAddress(mailDisplayName(from), from)
+	headers := map[string]string{
+		"From":                      fromHeader,
+		"To":                        strings.Join(to, ", "),
+		"Subject":                   encodeMailHeader(subject),
+		"MIME-Version":              "1.0",
+		"Content-Type":              "text/html; charset=UTF-8",
+		"Content-Transfer-Encoding": "8bit",
+	}
+	order := []string{"From", "To", "Subject", "MIME-Version", "Content-Type", "Content-Transfer-Encoding"}
+	var b strings.Builder
+	for _, key := range order {
+		fmt.Fprintf(&b, "%s: %s\r\n", key, headers[key])
+	}
+	fmt.Fprint(&b, "\r\n")
+	fmt.Fprint(&b, body)
+	return []byte(b.String())
+}
+
+func mailEventText(reason string) (title, status, timeLabel string) {
+	switch reason {
+	case "network re-login completed":
+		return "网络已恢复", "✅ 校园网已重新连接", "重连时间"
+	case "interface IPv4 changed":
+		return "网卡 IP 已变化", "✅ 网卡 IP 已变化", "变化时间"
+	case "heartbeat started":
+		return "监控已启动", "✅ 校园网监控已启动", "启动时间"
+	default:
+		return "状态通知", "✅ 校园网状态通知", "通知时间"
+	}
+}
+
+func (a *App) buildNotificationHTML(status, timeLabel string, at time.Time, items []InterfaceIP, primaryIP string, attempts int, extra string) string {
+	account := strings.TrimSpace(a.cfg.Username)
+	if account == "" {
+		account = "-"
+	}
+	timeText := at.Format("2006-01-02 15:04:05")
+	var b strings.Builder
+	fmt.Fprint(&b, `<!doctype html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;background:#ffffff;color:#111;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,'Microsoft YaHei',sans-serif;font-size:18px;line-height:1.45;">`)
+	fmt.Fprint(&b, `<div style="max-width:720px;margin:0 auto;padding:24px 24px 32px;">`)
+	fmt.Fprintf(&b, `<div style="font-size:30px;color:#46c17b;margin:0 0 10px;">%s</div>`, html.EscapeString(status))
+	fmt.Fprint(&b, `<table cellspacing="0" cellpadding="0" style="width:100%;border-collapse:collapse;border:1px solid #ddd;margin:0 0 8px;font-size:20px;">`)
+	writeSummaryRow(&b, "账号", account, true)
+	writeSummaryRow(&b, "主要IP", primaryIP, true)
+	writeSummaryRow(&b, timeLabel, timeText, false)
+	writeSummaryRow(&b, "尝试次数", fmt.Sprintf("第 %d 次", attempts), false)
+	fmt.Fprint(&b, `</table>`)
+	if strings.TrimSpace(extra) != "" {
+		fmt.Fprintf(&b, `<pre style="margin:10px 0 0;padding:10px;background:#f7f7f7;border:1px solid #e1e1e1;color:#666;font-size:14px;white-space:pre-wrap;">%s</pre>`, html.EscapeString(extra))
+	}
+	fmt.Fprint(&b, `<div style="font-size:28px;margin:8px 0 12px;">所有网卡 IP</div>`)
+	fmt.Fprint(&b, `<table cellspacing="0" cellpadding="0" style="width:100%;border-collapse:collapse;font-size:20px;">`)
+	fmt.Fprint(&b, `<tr><th style="border:1px solid #ddd;background:#f7f7f7;padding:10px 12px;text-align:center;font-weight:700;">网卡</th><th style="border:1px solid #ddd;background:#f7f7f7;padding:10px 12px;text-align:center;font-weight:700;">IP 地址</th></tr>`)
+	if len(items) == 0 {
+		fmt.Fprint(&b, `<tr><td colspan="2" style="padding:8px 4px;color:#777;">未发现非 loopback IPv4 地址</td></tr>`)
+	} else {
+		for _, item := range items {
+			fmt.Fprintf(&b, `<tr><td style="padding:6px 4px;">%s</td><td style="padding:6px 4px;">%s</td></tr>`, html.EscapeString(item.Name), formatIPHTML(item.IP))
+		}
+	}
+	fmt.Fprint(&b, `</table>`)
+	fmt.Fprintf(&b, `<div style="margin-top:34px;color:#888;font-size:15px;">此邮件由 campus_monitor 自动发送 · %s</div>`, html.EscapeString(timeText))
+	fmt.Fprint(&b, `</div></body></html>`)
+	return b.String()
+}
+
+func writeSummaryRow(b *strings.Builder, label, value string, linkStyle bool) {
+	fmt.Fprintf(b, `<tr><td style="width:38%%;border:1px solid #ddd;background:#f7f7f7;padding:12px 16px;">%s</td><td style="border:1px solid #ddd;padding:12px 16px;">`, html.EscapeString(label))
+	if linkStyle {
+		fmt.Fprint(b, formatIPOrTextHTML(value))
+	} else {
+		fmt.Fprint(b, html.EscapeString(value))
+	}
+	fmt.Fprint(b, `</td></tr>`)
+}
+
+func formatIPOrTextHTML(value string) string {
+	if net.ParseIP(value) != nil {
+		return formatIPHTML(value)
+	}
+	return fmt.Sprintf(`<span style="color:#278db7;text-decoration:underline;">%s</span>`, html.EscapeString(value))
+}
+
+func formatIPHTML(ip string) string {
+	escaped := html.EscapeString(ip)
+	return fmt.Sprintf(`<span style="color:#278db7;text-decoration:underline;">%s</span>`, escaped)
+}
+
+func primaryInterfaceIP(items []InterfaceIP) string {
+	if len(items) == 0 {
+		return "-"
+	}
+	best := ""
+	bestScore := -1
+	for _, item := range items {
+		score := interfaceIPScore(item)
+		if score > bestScore {
+			best = item.IP
+			bestScore = score
+		}
+	}
+	if best == "" {
+		return items[0].IP
+	}
+	return best
+}
+
+func interfaceIPScore(item InterfaceIP) int {
+	name := strings.ToLower(item.Name)
+	parsedIP := net.ParseIP(item.IP)
+	if parsedIP == nil {
+		return 0
+	}
+	ip := parsedIP.To4()
+	if ip == nil {
+		return 0
+	}
+	score := 10
+	if strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "veth") || strings.HasPrefix(name, "virbr") {
+		score -= 20
+	}
+	if strings.HasPrefix(name, "tun") || strings.HasPrefix(name, "tap") || strings.HasPrefix(name, "wg") {
+		score -= 10
+	}
+	if ip[0] == 10 {
+		score += 30
+	} else if ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31 {
+		score += 20
+	} else if ip[0] == 192 && ip[1] == 168 {
+		score += 15
+	}
+	return score
+}
+
+func mailDisplayName(from string) string {
+	local, _, ok := strings.Cut(from, "@")
+	if ok && strings.TrimSpace(local) != "" {
+		return strings.TrimSpace(local)
+	}
+	return "campus_monitor"
+}
+
+func formatMailAddress(displayName, addr string) string {
+	addr = strings.TrimSpace(addr)
+	if strings.TrimSpace(displayName) == "" {
+		return addr
+	}
+	return encodeMailHeader(displayName) + " <" + addr + ">"
+}
+
+func encodeMailHeader(s string) string {
+	return "=?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte(s)) + "?="
+}
+
+func sendMailTLS(addr, host string, auth smtp.Auth, from string, to []string, msg []byte) error {
+	conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: host})
+	if err != nil {
+		return err
+	}
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer client.Close()
+
+	if err := client.Auth(auth); err != nil {
+		return err
+	}
+	if err := client.Mail(from); err != nil {
+		return err
+	}
+	for _, recipient := range to {
+		if err := client.Rcpt(recipient); err != nil {
+			return err
+		}
+	}
+	writer, err := client.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := writer.Write(msg); err != nil {
+		writer.Close()
+		return err
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	return client.Quit()
+}
+
 func (a *App) Logout() error {
 	_ = a.StopHeartbeat()
 	a.log("INFO", "Performing SSO/CAS/eportal logout")
-	closeResp(a.client.Get(a.cfg.SSOLogoutURL))
-	closeResp(a.client.Get(strings.TrimRight(a.cfg.PortalBase, "/") + "/cas-sso/logout?service=" + url.QueryEscape(strings.TrimRight(a.cfg.PortalBase, "/")+"/portal/pc/offlineSuccess")))
-	req, _ := http.NewRequest(http.MethodPost, strings.TrimRight(a.cfg.PortalBase, "/")+"/eportal/network/offline", strings.NewReader("{}"))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("isportal", "true")
-	closeResp(a.client.Do(req))
+
+	var failures []string
+	if err := a.LogoutEPortal(); err != nil {
+		a.log("WARN", "eportal logout failed: %v", err)
+		failures = append(failures, err.Error())
+	}
+
+	if err := a.logoutGET(a.cfg.SSOLogoutURL); err != nil {
+		a.log("WARN", "SSO logout failed: %v", err)
+		failures = append(failures, err.Error())
+	}
+	casLogoutURL := strings.TrimRight(a.cfg.PortalBase, "/") + "/cas-sso/logout?service=" + url.QueryEscape(strings.TrimRight(a.cfg.PortalBase, "/")+"/portal/pc/offlineSuccess")
+	if err := a.logoutGET(casLogoutURL); err != nil {
+		a.log("WARN", "CAS logout failed: %v", err)
+		failures = append(failures, err.Error())
+	}
+
+	time.Sleep(2 * time.Second)
+	if a.CheckNetwork() {
+		return errors.New("logout submitted but connectivity check still shows online")
+	}
+	a.log("INFO", "Logout completed, connectivity check is offline")
+	if len(failures) > 0 {
+		a.log("WARN", "Logout completed with non-fatal endpoint errors: %s", strings.Join(failures, "; "))
+	}
 	return nil
+}
+
+func (a *App) LogoutEPortal() error {
+	base := strings.TrimRight(a.cfg.PortalBase, "/")
+	var failures []string
+
+	info, err := a.eportalOnlineInfo()
+	if err != nil {
+		a.log("WARN", "Get eportal online user info failed: %v", err)
+		failures = append(failures, err.Error())
+	}
+	userIndex := firstNonEmpty(info["userIndex"], info["userindex"], info["user_index"])
+	if userIndex != "" {
+		form := url.Values{}
+		form.Set("userIndex", userIndex)
+		if err := a.logoutForm(base+"/eportal/InterFace.do?method=logout", form); err != nil {
+			failures = append(failures, err.Error())
+		}
+	} else {
+		a.log("WARN", "eportal online user info did not include userIndex")
+	}
+
+	req, err := http.NewRequest(http.MethodPost, base+"/eportal/network/offline", strings.NewReader("{}"))
+	if err != nil {
+		failures = append(failures, err.Error())
+	} else {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("isportal", "true")
+		if err := a.logoutRequest(req, "eportal network offline"); err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+
+	if len(failures) > 0 {
+		return errors.New(strings.Join(failures, "; "))
+	}
+	return nil
+}
+
+func (a *App) eportalOnlineInfo() (map[string]string, error) {
+	endpoint := strings.TrimRight(a.cfg.PortalBase, "/") + "/eportal/InterFace.do?method=getOnlineUserInfo"
+	info, err := a.eportalOnlineInfoRequest(http.MethodGet, endpoint)
+	if err == nil && firstNonEmpty(info["userIndex"], info["userindex"], info["user_index"]) != "" {
+		return info, nil
+	}
+	postInfo, postErr := a.eportalOnlineInfoRequest(http.MethodPost, endpoint)
+	if postErr == nil {
+		if firstNonEmpty(postInfo["userIndex"], postInfo["userindex"], postInfo["user_index"]) != "" {
+			return postInfo, nil
+		}
+		if err == nil {
+			return postInfo, nil
+		}
+	}
+	if err != nil {
+		return info, err
+	}
+	return info, nil
+}
+
+func (a *App) eportalOnlineInfoRequest(method, endpoint string) (map[string]string, error) {
+	req, err := http.NewRequest(method, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	resp.Body.Close()
+	text := strings.TrimSpace(string(body))
+	a.log("INFO", "eportal online info %s response: HTTP %d %s", method, resp.StatusCode, short(text, 600))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return parseJSONStrings(body), fmt.Errorf("getOnlineUserInfo HTTP %d: %s", resp.StatusCode, short(text, 600))
+	}
+	return parseJSONStrings(body), nil
+}
+
+func (a *App) logoutForm(endpoint string, form url.Values) error {
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	return a.logoutRequest(req, endpoint)
+}
+
+func (a *App) logoutGET(endpoint string) error {
+	resp, err := a.client.Get(endpoint)
+	if err != nil {
+		return err
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	resp.Body.Close()
+	text := strings.TrimSpace(stripHTML(string(body)))
+	a.log("INFO", "Logout GET %s -> HTTP %d %s", safeShortURL(endpoint, 160), resp.StatusCode, short(text, 300))
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return fmt.Errorf("GET %s HTTP %d", safeShortURL(endpoint, 120), resp.StatusCode)
+	}
+	return nil
+}
+
+func (a *App) logoutRequest(req *http.Request, label string) error {
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	text := strings.TrimSpace(string(body))
+	a.log("INFO", "%s response: HTTP %d %s", label, resp.StatusCode, short(stripHTML(text), 500))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("%s HTTP %d: %s", label, resp.StatusCode, short(stripHTML(text), 500))
+	}
+	if logoutResponseFailed(text) {
+		return fmt.Errorf("%s failed: %s", label, short(stripHTML(text), 500))
+	}
+	return nil
+}
+
+func logoutResponseFailed(text string) bool {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, `"result":"fail"`) || strings.Contains(lower, `"result": "fail"`) ||
+		strings.Contains(lower, `"success":false`) || strings.Contains(text, "\u4e0b\u7ebf\u5931\u8d25") ||
+		strings.Contains(text, "\u6ce8\u9500\u5931\u8d25") {
+		return true
+	}
+	return false
+}
+
+func parseJSONStrings(body []byte) map[string]string {
+	out := map[string]string{}
+	var data map[string]any
+	if err := json.Unmarshal(body, &data); err == nil {
+		for key, value := range data {
+			switch v := value.(type) {
+			case string:
+				out[key] = v
+			case float64, bool:
+				out[key] = fmt.Sprint(v)
+			}
+		}
+	}
+	text := string(body)
+	for _, key := range []string{"userIndex", "userindex", "user_index"} {
+		if out[key] != "" {
+			continue
+		}
+		re := regexp.MustCompile(`(?i)"` + regexp.QuoteMeta(key) + `"\s*:\s*"([^"]+)"`)
+		if m := re.FindStringSubmatch(text); len(m) >= 2 {
+			out[key] = m[1]
+		}
+	}
+	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 func (a *App) CaptureLogin() error {
@@ -884,12 +1895,106 @@ func extractElement(html, id string) string {
 	return strings.TrimSpace(m[1])
 }
 
+func summarizeLoginFailure(raw string) string {
+	candidates := []string{}
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(`(?is)<[^>]*(?:error|message|tips|alert)[^>]*>(.*?)</[^>]+>`),
+		regexp.MustCompile(`(?is)["'](?:error|message|msg|tips|notice|description)["']\s*:\s*["']([^"']+)["']`),
+		regexp.MustCompile(`(?is)(用户名或密码错误|密码错误|账号或密码错误|认证失败|登录失败|用户不存在|账户不存在|账号不存在|密码不正确|验证码错误|已被锁定|账号已停用|用户已在线)`),
+	}
+	for _, re := range patterns {
+		matches := re.FindAllStringSubmatch(raw, 8)
+		for _, match := range matches {
+			if len(match) >= 2 {
+				text := strings.TrimSpace(stripHTML(unescapeJSString(match[1])))
+				if text != "" {
+					candidates = append(candidates, text)
+				}
+			}
+		}
+	}
+	for _, candidate := range candidates {
+		if !looksLikePageConfig(candidate) {
+			return candidate
+		}
+	}
+	text := stripHTML(raw)
+	parts := strings.Fields(text)
+	filtered := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if looksLikePageConfig(part) {
+			continue
+		}
+		filtered = append(filtered, part)
+		if len(strings.Join(filtered, " ")) > 800 {
+			break
+		}
+	}
+	if len(filtered) == 0 {
+		return short(text, 800)
+	}
+	return short(strings.Join(filtered, " "), 800)
+}
+
+func looksLikePageConfig(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return strings.Contains(lower, "dictconfig") ||
+		strings.Contains(lower, "customlayoutdistance") ||
+		strings.Contains(lower, "usernamepassword.svg") ||
+		strings.Contains(lower, "backgroundsize") ||
+		strings.HasPrefix(lower, "{") ||
+		strings.HasPrefix(lower, "body")
+}
+
+func unescapeJSString(s string) string {
+	replacer := strings.NewReplacer(`\"`, `"`, `\'`, `'`, `\/`, `/`, `\n`, " ", `\r`, " ", `\t`, " ")
+	return replacer.Replace(s)
+}
+
 func extractHTMLRedirect(html string) string {
 	patterns := []*regexp.Regexp{
-		regexp.MustCompile(`(?is)location\.href\s*=\s*["']([^"']+)["']`),
+		regexp.MustCompile(`(?is)(?:top\.)?(?:self\.)?(?:window\.)?location\.href\s*=\s*["']([^"']+)["']`),
+		regexp.MustCompile(`(?is)(?:top\.)?(?:self\.)?(?:window\.)?location\s*=\s*["']([^"']+)["']`),
 		regexp.MustCompile(`(?is)location\.replace\(\s*["']([^"']+)["']\s*\)`),
-		regexp.MustCompile(`(?is)window\.location\s*=\s*["']([^"']+)["']`),
+		regexp.MustCompile(`(?is)location\.assign\(\s*["']([^"']+)["']\s*\)`),
 		regexp.MustCompile(`(?is)<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"']+)["']`),
+	}
+	for _, re := range patterns {
+		m := re.FindStringSubmatch(html)
+		if len(m) >= 2 {
+			return normalizeHTMLURL(strings.TrimSpace(m[1]))
+		}
+	}
+	return ""
+}
+
+func normalizeHTMLURL(raw string) string {
+	replacer := strings.NewReplacer("&amp;", "&", "&#38;", "&", "\\/", "/", "\\u0026", "&")
+	return replacer.Replace(raw)
+}
+
+func isEPortalIndexURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return strings.Contains(strings.ToLower(raw), "/eportal/index.jsp")
+	}
+	return strings.Contains(strings.ToLower(u.Path), "/eportal/index.jsp")
+}
+
+func isPortalMainURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return strings.Contains(strings.ToLower(raw), "/portal/portal-main")
+	}
+	return strings.Contains(strings.ToLower(u.Path), "/portal/portal-main")
+}
+
+func extractEPortalService(html string) string {
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(`(?is)<input[^>]+name=["']service["'][^>]+value=["']([^"']*)["']`),
+		regexp.MustCompile(`(?is)<input[^>]+value=["']([^"']*)["'][^>]+name=["']service["']`),
+		regexp.MustCompile(`(?is)<option[^>]+value=["']([^"']+)["'][^>]*selected`),
+		regexp.MustCompile(`(?is)service\s*[:=]\s*["']([^"']+)["']`),
 	}
 	for _, re := range patterns {
 		m := re.FindStringSubmatch(html)
@@ -1009,11 +2114,11 @@ func fatal(err error) {
 }
 
 func printHelp() {
-	fmt.Println(`Campus Network Auth (Go)
+	fmt.Print(`Campus Network Auth (Go)
 
 Usage:
   gologin init                   Interactive configuration
-  gologin login [user] [pass]    Login and start heartbeat; runs init if no config
+  gologin login                  Login with account pool, start heartbeat, and return
   gologin check                  Check connectivity
   gologin status                 Show status
   gologin heartbeat              Run heartbeat daemon in foreground

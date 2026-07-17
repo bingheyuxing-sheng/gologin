@@ -1,5 +1,7 @@
 # Go compiled binary
 gologin
+gologin-test
+gologin-*
 
 # IDE
 .idea/
@@ -7,3 +9,11 @@ gologin
 *.swp
 *.swo
 *~
+
+# Local runtime/config files
+campus.conf
+campus.log
+.heartbeat.pid
+gologin-*.pcap
+gologin-*.tcpdump.txt
+gologin-*.tcpdump.log

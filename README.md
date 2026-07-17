@@ -1,45 +1,108 @@
 # Campus Network Auth (Go)
 
-A single-binary campus network authentication tool built in Go. Recommended for OPNsense/FreeBSD deployments. Only one executable needed after compilation — no dependency on bash, GNU grep, GNU base64, or other tools that vary across systems.
+A single-binary campus network authentication tool built in Go. It logs in to
+the campus network, starts a background heartbeat monitor, re-authenticates
+when external network access fails, and sends email when interface IPv4
+addresses change.
 
 ## Files
 
 ```text
 go/
-├── campus.go
-├── go.mod
-├── build-freebsd.sh
-└── README.md
+|-- campus.go
+|-- campus.example.conf
+|-- go.mod
+`-- README.md
 ```
+
+`campus.conf` is the real local configuration file. It is ignored by git and
+should stay on the target machine.
 
 ## Build
 
-On a machine with Go installed:
+Build for the current machine:
 
 ```sh
 go build -buildvcs=false -o gologin campus.go
 ```
 
-Cross-compile for OPNsense/FreeBSD amd64:
+Check the target architecture on OPNsense:
 
 ```sh
-GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w" -o gologin campus.go
+uname -m
 ```
 
-Or simply run:
+Cross-compile for OPNsense 25.7 / FreeBSD 14.x `amd64`:
 
 ```sh
-./build-freebsd.sh
+GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w" -o gologin-freebsd-amd64 campus.go
 ```
 
-## Deploy to OPNsense
+Cross-compile for OPNsense 25.7 / FreeBSD 14.x `arm64`:
 
 ```sh
-chmod +x gologin
-mkdir -p /root/campus_login
-mv gologin /root/campus_login/gologin
-ln -sf /root/campus_login/gologin /usr/local/bin/gologin
+GOOS=freebsd GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w" -o gologin-freebsd-arm64 campus.go
 ```
+
+Cross-compile for FreeBSD `armv7`:
+
+```sh
+GOOS=freebsd GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w" -o gologin-freebsd-armv7 campus.go
+```
+
+## Configuration
+
+Create a local config:
+
+```sh
+cp campus.example.conf campus.conf
+```
+
+Then run:
+
+```sh
+./gologin init
+```
+
+or directly:
+
+```sh
+./gologin login
+```
+
+If `campus.conf` is missing or incomplete, `gologin login` enters interactive
+setup and asks for:
+
+- one or more campus accounts and their independent passwords
+- recipient email
+- sender email authorization code when recipient email is configured and
+  `SMTP_PASSWORD` is empty
+
+The account pool is stored as a single-line JSON array:
+
+```text
+CAMPUS_ACCOUNT_POOL='[{"username":"account1","password":"password1"},{"username":"account2","password":"password2"}]'
+```
+
+Malformed JSON causes an immediate error that includes a correct example. The
+account passwords remain only in the local `campus.conf`; they are not built
+into the program.
+
+The real `campus.conf` is written with `0600` permissions and ignored by git.
+Keep it only on the target machine.
+
+163 mail defaults are included:
+
+```text
+SMTP_HOST='smtp.163.com'
+SMTP_PORT=465
+SMTP_USERNAME='bingheyuxing@163.com'
+MAIL_FROM='bingheyuxing@163.com'
+```
+
+Fill `SMTP_PASSWORD` only in the local `campus.conf` when email notifications
+are enabled. Fill `MAIL_TO` with the recipient email address, or leave it empty
+to disable notification email.
 
 ## Usage
 
@@ -54,38 +117,67 @@ gologin logpath
 gologin capture
 ```
 
-`gologin login` reads `campus.conf` from the same directory. If no account/password is configured, it enters interactive setup first, saves, and then proceeds with login.
+`gologin login` reads `campus.conf`, logs in if needed, waits until external
+network access is available, starts the background heartbeat monitor, and then
+returns to the shell.
+
+The heartbeat monitor:
+
+- sends one startup email with all non-loopback interface IPv4 addresses
+- checks external network access every `HEARTBEAT_INTERVAL` seconds
+- retries the current account up to three times, waiting five seconds after
+  each failure, then rotates through the remaining accounts
+- sends email after successful re-authentication
+- sends an account-switch recovery email only when background re-authentication
+  succeeds with a different account
+- sends email when any interface IPv4 snapshot changes
+
+Foreground `gologin login` uses the same three-attempt limit for each account,
+but sends no switch email. It exits with an error after one complete pool pass.
+The background monitor also exits after one complete pool pass fails. Rotation
+position is kept only in memory, so a new program start begins with the first
+configured account.
+
+Default heartbeat interval is 300 seconds.
+
+Stop the background monitor:
+
+```sh
+gologin stop
+```
+
+Check status:
+
+```sh
+gologin status
+```
 
 ## Logging
 
-The Go version outputs to both terminal and the configured log file. When the working directory is `/root/campus_login`, or `CAMPUS_HOME=/root/campus_login` is set, the default log location is:
+The Go version outputs to both terminal and the configured log file. When the
+working directory is `/root/campus_login`, or `CAMPUS_HOME=/root/campus_login`
+is set, the default log location is:
 
 ```text
 /root/campus_login/campus.log
 ```
 
-To inspect on login failure:
+Inspect logs:
 
 ```sh
 gologin logpath
 tail -f "$(gologin logpath)"
 ```
 
-You can also change the log path during `gologin init`, e.g.:
-
-```text
-/usr/local/campus_login/campus.log
-```
-
 ## Packet Capture for Troubleshooting
 
-On OPNsense, you can have the Go version start tcpdump and perform a login:
+You can start tcpdump and perform a login:
 
 ```sh
 gologin capture
 ```
 
-This generates the following files in the same directory:
+This generates files in the same directory:
 
 ```text
 gologin-<timestamp>.pcap
@@ -93,7 +185,8 @@ gologin-<timestamp>.tcpdump.txt
 gologin-<timestamp>.tcpdump.log
 ```
 
-Sensitive parameters such as ticket, sessionId, MAC, and NAS are hidden by default, and large HTML blocks are truncated. For full troubleshooting output:
+Sensitive parameters such as ticket, sessionId, MAC, and NAS are hidden by
+default, and large HTML blocks are truncated. For full troubleshooting output:
 
 ```sh
 env GOLOGIN_DEBUG=1 gologin login
@@ -102,10 +195,9 @@ env GOLOGIN_DEBUG=1 gologin capture
 
 ## Login Flow
 
-The Go version implements the campus network login flow based on HAR captures:
+The Go version implements these campus network login paths:
 
-- Fetch SSO login page
-- Extract `login-croypto` and `login-page-flowkey`
-- Encrypt password using AES-ECB-PKCS7
-- Submit to `/cas-sso/login`
-- Follow CAS/OAuth callbacks to complete authentication
+- SSO page with `login-croypto` and `login-page-flowkey`
+- CAS/OAuth callbacks that continue into `/portal/portal-main`
+- SSO pages that redirect with JavaScript to `/eportal/index.jsp`
+- direct eportal login through `/eportal/InterFace.do?method=login`
