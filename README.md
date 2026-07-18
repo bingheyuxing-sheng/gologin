@@ -5,6 +5,26 @@ the campus network, starts a background heartbeat monitor, re-authenticates
 when external network access fails, and sends email when interface IPv4
 addresses change.
 
+## Background
+
+This project targets the **RG-SAM+ Security Accounting Management System**
+(`RG-SAM+ 安全计费管理系统`) login flow commonly used by campus network
+portals. These networks usually require a browser-based portal login before
+servers can reach the public Internet. That workflow is manageable on a
+laptop, but it becomes unreliable on always-on machines such as routers, lab
+servers, NAS hosts, and OPNsense gateways: after a session expires or the
+uplink changes, the machine may stay offline until someone logs in manually
+again.
+
+`gologin` packages that workflow into one Go binary. It is designed to run
+without shell-script dependencies, handle the SSO/CAS/eportal redirects seen
+in the campus portal, keep a small heartbeat process in the background, and
+recover automatically when connectivity is lost.
+
+The tool is intended for personal or lab use on networks where the user already
+has valid campus credentials. Do not commit real accounts, passwords,
+authorization codes, packet captures, or runtime logs to this repository.
+
 ## Files
 
 ```text
